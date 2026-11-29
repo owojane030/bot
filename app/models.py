@@ -17,12 +17,29 @@ class CommandType(str, Enum):
 
     ADD_ITEMS = "add_items"
     CANCEL_ITEM = "cancel_item"
+    MIXED_ACTIONS = "mixed_actions"
     TERMINATE = "terminate"
     RESET = "reset"
     RESET_AND_APPLY_PENDING = "reset_and_apply_pending"
     RESUME = "resume"
     HELP = "help"
     IGNORE = "ignore"
+
+
+class OrderActionType(str, Enum):
+    """多行訊息中的單筆異動動作類型。"""
+
+    ADD = "add"
+    CANCEL = "cancel"
+
+
+@dataclass(frozen=True)
+class OrderAction:
+    """單行點餐或取消動作。"""
+
+    action: OrderActionType
+    item: str
+    quantity: int = 1
 
 
 @dataclass(frozen=True)
@@ -39,6 +56,7 @@ class ParsedCommand:
 
     command_type: CommandType
     items: list[ParsedItem] = field(default_factory=list)
+    actions: list[OrderAction] = field(default_factory=list)
     error_message: str | None = None
 
 

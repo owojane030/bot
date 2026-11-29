@@ -9,6 +9,9 @@ from app.formatter import (
 from app.models import (
     BotReply,
     CommandType,
+    OrderAction,
+    OrderActionType,
+    ParsedItem,
     PendingEntry,
     SessionState,
     SessionStatus,
@@ -30,6 +33,50 @@ class OrderBotService:
             (entry.user_id, entry.user_name, entry.items) for entry in pending_entries
         ]
         return self._repo.add_items(session_id, grouped_entries)
+
+    def _execute_actions(
+        self,
+        session_id: str,
+        user_id: str,
+        user_name: str,
+        actions: list[OrderAction],
+    ) -> BotReply:
+        """依序執行單行或多行的點餐與取消動作，統一回覆最新統計。"""
+        if len(actions) == 1 and actions[0].action == OrderActionType.CANCEL:
+            target = actions[0]
+            removed_qty, records = self._repo.cancel_item(
+                session_id, user_id, target.item, target.quantity
+            )
+            if removed_qty == 0:
+                return BotReply(
+                    text=f"ℹ️ {user_name} 目前沒有點「{target.item}」，紀錄未異動。"
+                )
+            return format_active_list_reply(
+                records,
+                notice=f"🗑️ 已為 {user_name} 取消「{target.item}」x{removed_qty}",
+            )
+
+        notices: list[str] = []
+        records: list = []
+        for act in actions:
+            if act.action == OrderActionType.ADD:
+                records = self._repo.add_items(
+                    session_id,
+                    [(user_id, user_name, [ParsedItem(act.item, act.quantity)])],
+                )
+                notices.append(f"✅ 已為 {user_name} 新增「{act.item}」x{act.quantity}")
+            else:
+                removed_qty, records = self._repo.cancel_item(
+                    session_id, user_id, act.item, act.quantity
+                )
+                if removed_qty == 0:
+                    notices.append(f"ℹ️ {user_name} 目前沒有點「{act.item}」，無法取消")
+                else:
+                    notices.append(
+                        f"🗑️ 已為 {user_name} 取消「{act.item}」x{removed_qty}"
+                    )
+
+        return format_active_list_reply(records, notice="\n".join(notices))
 
     def handle_message(
         self,
@@ -123,23 +170,20 @@ class OrderBotService:
             )
             return format_active_list_reply(records)
 
-        if parsed.command_type == CommandType.CANCEL_ITEM:
+        if parsed.command_type in (CommandType.CANCEL_ITEM, CommandType.MIXED_ACTIONS):
             if session.status == SessionStatus.CLOSED:
                 return format_closed_prompt_reply(
                     session.pending_entries,
-                    notice="⚠️ 目前點單已終止收單，無法直接取消品項。",
+                    notice="⚠️ 目前點單已終止收單，無法直接取消或異動品項。",
                 )
-            target = parsed.items[0]
-            removed_qty, records = self._repo.cancel_item(
-                session_id, user_id, target.item, target.quantity
-            )
-            if removed_qty == 0:
-                return BotReply(
-                    text=f"ℹ️ {user_name} 目前沒有點「{target.item}」，紀錄未異動。"
+            actions = parsed.actions or [
+                OrderAction(
+                    action=OrderActionType.CANCEL,
+                    item=item.item,
+                    quantity=item.quantity,
                 )
-            return format_active_list_reply(
-                records,
-                notice=f"🗑️ 已為 {user_name} 取消「{target.item}」x{removed_qty}",
-            )
+                for item in parsed.items
+            ]
+            return self._execute_actions(session_id, user_id, user_name, actions)
 
         return None

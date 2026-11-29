@@ -99,3 +99,34 @@ def test_reset_clears_everything_and_groups_are_isolated() -> None:
     g2_term = service.handle_message("group:g2", "u2", "小華", "-----")
     assert g2_term is not None
     assert "1. 牛肉麵 x1（小華）" in g2_term.text
+
+
+def test_multiline_mixed_add_and_cancel_in_same_message() -> None:
+    service = OrderBotService(InMemoryOrderRepository())
+    service.handle_message("group:g1", "u1", "小明", "*紅茶")
+
+    reply = service.handle_message("group:g1", "u1", "小明", "*綠茶\n*取消 紅茶")
+    assert reply is not None
+    assert "已為 小明 新增「綠茶」x1" in reply.text
+    assert "已為 小明 取消「紅茶」x1" in reply.text
+    assert "1. 綠茶 x1（小明）" in reply.text
+    assert "取消 紅茶" not in reply.text
+    assert "1. 紅茶" not in reply.text
+    assert "👥 已點餐人員（共 1 人）：小明" in reply.text
+
+    # 測試多行混用無空白 *取消 與不存在的品項
+    reply2 = service.handle_message("group:g1", "u1", "小明", "*烏龍茶\n*取消綠茶\n*取消冬瓜茶")
+    assert reply2 is not None
+    assert "已為 小明 新增「烏龍茶」x1" in reply2.text
+    assert "已為 小明 取消「綠茶」x1" in reply2.text
+    assert "目前沒有點「冬瓜茶」" in reply2.text
+    assert "1. 烏龍茶 x1（小明）" in reply2.text
+
+    # 多行內混寫 *重製 不應清空現有紀錄
+    mixed_reset = service.handle_message("group:g1", "u1", "小明", "*奶茶\n*重製")
+    assert mixed_reset is not None
+    assert "單獨" in mixed_reset.text
+    term = service.handle_message("group:g1", "u1", "小明", "-----")
+    assert term is not None
+    assert "1. 烏龍茶 x1（小明）" in term.text
+    assert "奶茶" not in term.text

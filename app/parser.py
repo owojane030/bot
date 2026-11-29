@@ -2,7 +2,13 @@
 
 import re
 
-from app.models import CommandType, ParsedCommand, ParsedItem
+from app.models import (
+    CommandType,
+    OrderAction,
+    OrderActionType,
+    ParsedCommand,
+    ParsedItem,
+)
 
 _TERMINATE_RE = re.compile(r"^\s*-{5,}\s*$")
 _RESET_RE = re.compile(r"^\*\s*(?:重製|重置)\s*$")
@@ -13,6 +19,13 @@ _CANCEL_RE = re.compile(r"^\*\s*取消(?:\s+(.*)|(.*))?$")
 _QTY_SUFFIX_RE = re.compile(r"^(.*?)\s*[xX×*]\s*(\d+)\s*$")
 
 MAX_ITEM_QUANTITY = 999
+
+_STANDALONE_CONTROL_PATTERNS = (
+    _RESET_APPLY_RE,
+    _RESET_RE,
+    _RESUME_RE,
+    _HELP_RE,
+)
 
 
 def _normalize_spaces(text: str) -> str:
@@ -38,6 +51,32 @@ def _parse_item_and_quantity(raw_content: str) -> tuple[ParsedItem | None, str |
     return ParsedItem(item=cleaned, quantity=1), None
 
 
+def _parse_cancel_line(line: str) -> tuple[OrderAction | None, str | None]:
+    """解析單行 *取消 指令（有無空白皆可）。"""
+    cancel_match = _CANCEL_RE.match(line)
+    if not cancel_match:
+        return None, None
+
+    raw_target = (cancel_match.group(1) or cancel_match.group(2) or "").strip()
+    if not raw_target:
+        return None, "請輸入要取消的品項，例如：*取消 雞腿飯"
+
+    parsed_item, err = _parse_item_and_quantity(raw_target)
+    if err:
+        return None, err
+    if parsed_item is None:
+        return None, "請輸入要取消的品項，例如：*取消 雞腿飯"
+
+    return (
+        OrderAction(
+            action=OrderActionType.CANCEL,
+            item=parsed_item.item,
+            quantity=parsed_item.quantity,
+        ),
+        None,
+    )
+
+
 def parse_message(text: str) -> ParsedCommand:
     """解析使用者傳送的純文字訊息為對應指令。"""
     if not text:
@@ -47,6 +86,7 @@ def parse_message(text: str) -> ParsedCommand:
     if not stripped:
         return ParsedCommand(command_type=CommandType.IGNORE)
 
+    # 終止與控制指令必須單獨成則傳送才生效
     if _TERMINATE_RE.match(stripped):
         return ParsedCommand(command_type=CommandType.TERMINATE)
 
@@ -62,30 +102,29 @@ def parse_message(text: str) -> ParsedCommand:
     if _HELP_RE.match(stripped):
         return ParsedCommand(command_type=CommandType.HELP)
 
-    cancel_match = _CANCEL_RE.match(stripped)
-    if cancel_match:
-        raw_target = (cancel_match.group(1) or cancel_match.group(2) or "").strip()
-        if not raw_target:
-            return ParsedCommand(
-                command_type=CommandType.CANCEL_ITEM,
-                error_message="請輸入要取消的品項，例如：*取消 雞腿飯",
-            )
-        parsed_item, err = _parse_item_and_quantity(raw_target)
-        if err:
-            return ParsedCommand(command_type=CommandType.CANCEL_ITEM, error_message=err)
-        if parsed_item is None:
-            return ParsedCommand(
-                command_type=CommandType.CANCEL_ITEM,
-                error_message="請輸入要取消的品項，例如：*取消 雞腿飯",
-            )
-        return ParsedCommand(command_type=CommandType.CANCEL_ITEM, items=[parsed_item])
-
-    # 支援單則訊息多行點餐，擷取所有以 * 開頭的行
-    parsed_items: list[ParsedItem] = []
+    # 多行訊息僅開放 *點餐 與 *取消 混用
+    actions: list[OrderAction] = []
     for line in stripped.splitlines():
         line_stripped = line.strip()
         if not line_stripped.startswith("*"):
             continue
+
+        if any(pattern.match(line_stripped) for pattern in _STANDALONE_CONTROL_PATTERNS):
+            return ParsedCommand(
+                command_type=CommandType.ADD_ITEMS,
+                error_message="「*重製」、「*接續」與「*說明」等控制指令請單獨一則訊息傳送，勿與點餐混寫。",
+            )
+
+        cancel_action, cancel_err = _parse_cancel_line(line_stripped)
+        if cancel_err:
+            return ParsedCommand(
+                command_type=CommandType.CANCEL_ITEM,
+                error_message=cancel_err,
+            )
+        if cancel_action is not None:
+            actions.append(cancel_action)
+            continue
+
         content = line_stripped[1:].strip()
         if not content:
             continue
@@ -93,9 +132,35 @@ def parse_message(text: str) -> ParsedCommand:
         if err:
             return ParsedCommand(command_type=CommandType.ADD_ITEMS, error_message=err)
         if parsed_item is not None:
-            parsed_items.append(parsed_item)
+            actions.append(
+                OrderAction(
+                    action=OrderActionType.ADD,
+                    item=parsed_item.item,
+                    quantity=parsed_item.quantity,
+                )
+            )
 
-    if parsed_items:
-        return ParsedCommand(command_type=CommandType.ADD_ITEMS, items=parsed_items)
+    if not actions:
+        return ParsedCommand(command_type=CommandType.IGNORE)
 
-    return ParsedCommand(command_type=CommandType.IGNORE)
+    action_types = {a.action for a in actions}
+    items = [ParsedItem(item=a.item, quantity=a.quantity) for a in actions]
+
+    if action_types == {OrderActionType.ADD}:
+        return ParsedCommand(
+            command_type=CommandType.ADD_ITEMS,
+            items=items,
+            actions=actions,
+        )
+
+    if action_types == {OrderActionType.CANCEL}:
+        return ParsedCommand(
+            command_type=CommandType.CANCEL_ITEM,
+            items=items,
+            actions=actions,
+        )
+
+    return ParsedCommand(
+        command_type=CommandType.MIXED_ACTIONS,
+        actions=actions,
+    )
